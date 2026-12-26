@@ -109,7 +109,7 @@ The new method is not numerically identical to the notebook; compare the results
 
 ## 5. Troubleshooting and limitations
 
-- **Earth Engine authentication:** The app administrator should check the server-side EE_PROJECT and EE_SERVICE_ACCOUNT_JSON settings, project registration, permissions, API enablement and GFPLAIN250 access. Visitors need no authentication. The application now shows a non-secret diagnostic reference in the error message and a fixed explanation in the server logs. No raw provider authentication error, private key, access token, or project ID is logged by the diagnostic handler.
+- **Earth Engine authentication:** The app administrator should check the server-side EE_PROJECT and EE_SERVICE_ACCOUNT_JSON settings, project registration, permissions, API enablement and GFPLAIN250 access. Visitors need no authentication. The application now shows a non-secret diagnostic reference in the error message and a fixed explanation in the server logs. The authentication diagnostic handler does not log raw provider authentication errors, private keys, access tokens or project IDs.
 
 | Error reference | What the app owner should check |
 |---|---|
@@ -127,7 +127,7 @@ The new method is not numerically identical to the notebook; compare the results
 
 The error categories are best-effort based on the stage of initialization and known provider error patterns. They do not guarantee identification of every possible cause.
 
-Floodplain retrieval now uses the authenticated Earth Engine Python `ee.data.computePixels` API with an explicit 250 m EPSG:6933 grid and a single UInt8 band. This avoids a separate unauthenticated download request. The returned structured NumPy raster is written locally as a GeoTIFF. Source GFPLAIN250 classification and the analysis resolution are unchanged; explicit alignment may shift the grid slightly relative to older results.
+Floodplain retrieval now uses the authenticated Earth Engine Python `ee.data.computePixels` API with an explicit 250 m EPSG:6933 grid and a single UInt8 band. This avoids a separate unauthenticated download request. The returned structured NumPy raster is written locally as a GeoTIFF. An authenticated GeoTIFF response is retried on the identical grid when NumPy encoding fails unexpectedly. Known permission, quota or extraction-size failures are not retried. Source GFPLAIN250 classification and the analysis resolution are unchanged; explicit alignment may shift the grid slightly relative to older results.
 
 Additional non-secret floodplain extraction references:
 - FP-201: dataset/asset access, empty source image or compute permissions.
@@ -138,13 +138,13 @@ Additional non-secret floodplain extraction references:
 - FP-206: local raster write/storage error.
 - FP-207: geometry preparation error.
 
-These references appear in the app; fixed diagnostic explanations appear in server logs without raw credentials or provider error text.
+These references appear in the app. On unclassified extraction errors, the owner-only Streamlit logs now also contain the failing API step, exception type and a scrubbed provider message. The app tries an authenticated one-pixel compute and counts source images intersecting the area when both binary formats fail unexpectedly. No raw provider diagnostic is displayed to visitors. Open the deployed app → Manage app → cloud logs and locate "Floodplain provider diagnostic". Review and redact any sensitive text before sharing a log excerpt.
 - **USGS:** The source notebook depends on a Google Drive lookup-table archive. The owner must keep it readable, and the linked year-specific rasters must remain available.
 - **NLCD:** The original MRLC full-raster archives can be very large. If a year is unavailable or the URL has changed, the analysis will not finish; use an available date or update the download URL in the app to the matching categorical land-cover archive.
 - **ESA / CDS:** Check the token and dataset terms. The CDS request can be queued or take a long time. The app preserves the original notebook's dataset/version requests (pre-2016 v2_0_7cds, 2016 onward v2_1_1).
 - **Large regions:** Earth Engine synchronous downloads have size/dimension limits. The app rejects large bounding boxes proactively for its authenticated computePixels request. USGS/NLCD/ESA downloads may contain full-extent source datasets even for a small study area and require significant time, disk space and memory. Streamlit Community Cloud may time out or exceed its resource limits. For substantial analyses use a local workstation or appropriately provisioned server. This workflow does not support AOIs across the antimeridian or beyond 86 degrees latitude.
 - **No overlap:** The app requires both years to have recognized valid land-cover values within the selected floodplain.
-- **Testing:** The converter was syntax-checked, Streamlit startup was tested, and the reclassification, change-mask, area-statistics and result archive were tested on synthetic data. Server-only authentication and direct pixel extraction were tested using mocked Earth Engine responses, including validation of the exact 250 m grid and GeoTIFF output; live authenticated Earth Engine/CDS access and public deployment require owner configuration and have not been verified.
+- **Testing:** The converter was syntax-checked, Streamlit startup was tested, and the reclassification, change-mask, area-statistics and result archive were tested on synthetic data. Server-only authentication and direct pixel extraction were tested using mocked Earth Engine responses, including real SDK expression serialization with remote calls mocked, validation of the exact 250 m grid, GeoTIFF fallback and output; live authenticated Earth Engine/CDS access and public deployment require owner configuration and have not been verified.
 
 ## References
 

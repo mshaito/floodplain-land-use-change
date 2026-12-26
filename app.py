@@ -356,6 +356,32 @@ class FloodplainExtractionError(RuntimeError):
         super().__init__(message)
 
 
+def sanitized_provider_detail(exc):
+    """Owner-only diagnostics; strip credential-like data and URL material."""
+    value = str(exc)
+    try:
+        info = service_account_info() or {}
+        for name in ("private_key", "private_key_id", "client_email", "client_id"):
+            secret = info.get(name)
+            if isinstance(secret, str) and secret:
+                value = value.replace(secret, "[REDACTED]")
+                value = value.replace(json.dumps(secret)[1:-1], "[REDACTED]")
+    except Exception:
+        pass
+    value = re.sub(r"-----BEGIN [^-]+-----[\s\S]*?-----END [^-]+-----", "[REDACTED KEY]", value)
+    value = re.sub(r"https?://[^\s\"']+", "[REDACTED URL]", value)
+    value = re.sub(r"(?i)bearer\s+[^\s,;]+", "Bearer [REDACTED]", value)
+    value = re.sub(r"(?i)(access_token|refresh_token|id_token|api_key|private_key|client_secret|authorization)([\"']?\s*[:=]\s*)[^\s,;]+", r"\1\2[REDACTED]", value)
+    value = re.sub(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "[REDACTED EMAIL]", value)
+    value = re.sub(r"\s+", " ", value).strip()
+    # This is emitted only to the Streamlit server console, never to visitors.
+    return f"{type(exc).__name__}: {value[:800]}"
+
+
+def log_floodplain_provider_error(stage, exc):
+    EE_LOG.warning("Floodplain provider diagnostic (%s): %s", stage, sanitized_provider_detail(exc))
+
+
 def fail_floodplain(code):
     EE_LOG.warning("Floodplain extraction failed [%s]. %s", code, FP_HINTS[code])
     raise FloodplainExtractionError(code) from None
@@ -378,6 +404,85 @@ def classify_floodplain_error(exc):
     )):
         return "FP-201"
     return "FP-204"
+
+
+def _decode_floodplain_numpy(pixels, height, width):
+    if not isinstance(pixels, np.ndarray) or not pixels.dtype.names or "Floodplain" not in pixels.dtype.names:
+        raise ValueError("Expected a structured NumPy array with a Floodplain band.")
+    raw = np.asarray(pixels["Floodplain"])
+    if raw.shape != (height, width):
+        raise ValueError("Returned array does not match the requested grid dimensions.")
+    return raw
+
+
+def _decode_floodplain_geotiff(payload, grid):
+    if not isinstance(payload, (bytes, bytearray)):
+        raise ValueError("Expected GeoTIFF binary data.")
+    with rasterio.MemoryFile(bytes(payload)) as mem:
+        with mem.open() as src:
+            if src.count != 1 or src.width != grid["width"] or src.height != grid["height"]:
+                raise ValueError("Returned GeoTIFF does not match the requested raster dimensions.")
+            # When present, verify the provider's spatial metadata against the known grid.
+            # If omitted, the explicit computePixels grid determines the pixel locations.
+            if src.crs is not None and (
+                src.crs != grid["crs"] or not src.transform.almost_equals(grid["transform"], precision=0.0001)
+            ):
+                raise ValueError("Returned GeoTIFF does not match the requested projection/transform.")
+            return src.read(1, masked=True).filled(0)
+
+
+def _diagnose_floodplain_source(region, request):
+    """Only run two tiny owner-facing diagnostics after an unclassified failure."""
+    try:
+        probe = ee.Image.constant(1).rename("probe").toUint8()
+        tiny_grid = dict(request["grid"])
+        tiny_grid["dimensions"] = {"width": 1, "height": 1}
+        ee.data.computePixels({
+            "expression": probe, "fileFormat": "GEO_TIFF", "bandIds": ["probe"],
+            "grid": tiny_grid,
+        })
+        EE_LOG.warning("Floodplain provider diagnostic: authenticated one-pixel compute succeeded.")
+    except Exception as exc:
+        log_floodplain_provider_error("one-pixel compute", exc)
+    try:
+        count = ee.ImageCollection(GFP_COLLECTION).filterBounds(region).size().getInfo()
+        if isinstance(count, (int, float)):
+            EE_LOG.warning("Floodplain provider diagnostic: %d GFPLAIN250 images intersect the requested study area.", int(count))
+    except Exception as exc:
+        log_floodplain_provider_error("GFPLAIN250 source availability", exc)
+
+
+def fetch_floodplain_pixels(request, grid, region):
+    """Try NumPy encoding, then GeoTIFF encoding on the identical authorized grid."""
+    try:
+        pixels = ee.data.computePixels({**request, "fileFormat": "NUMPY_NDARRAY"})
+    except Exception as exc:
+        log_floodplain_provider_error("NumPy computePixels request", exc)
+        code = classify_floodplain_error(exc)
+        # Avoid redundant expensive requests on known quota, permission or size failures.
+        if code != "FP-204":
+            fail_floodplain(code)
+    else:
+        try:
+            return _decode_floodplain_numpy(pixels, grid["height"], grid["width"])
+        except Exception as exc:
+            log_floodplain_provider_error("NumPy response decoding", exc)
+
+    try:
+        payload = ee.data.computePixels({**request, "fileFormat": "GEO_TIFF"})
+    except Exception as exc:
+        log_floodplain_provider_error("GeoTIFF computePixels retry", exc)
+        code = classify_floodplain_error(exc)
+        if code == "FP-204":
+            _diagnose_floodplain_source(region, request)
+        fail_floodplain(code)
+    try:
+        raw = _decode_floodplain_geotiff(payload, grid)
+    except Exception as exc:
+        log_floodplain_provider_error("GeoTIFF response decoding", exc)
+        fail_floodplain("FP-205")
+    EE_LOG.info("Floodplain pixels retrieved with authenticated GeoTIFF fallback.")
+    return raw
 
 
 def export_floodplain(aoi, project, out_path):
@@ -411,41 +516,36 @@ def export_floodplain(aoi, project, out_path):
                 json.loads(json.dumps(mapping(geom))),
                 proj="EPSG:4326", geodesic=False,
             )
-        except Exception:
+        except Exception as exc:
+            log_floodplain_provider_error("prepare study geometry", exc)
             fail_floodplain("FP-207")
         try:
-            # Preserve the source notebook's GFPLAIN250 convention: raw 0
-            # becomes 1; unmatched/masked pixels become 0 in the output.
+            # Preserve the notebook's original GFPLAIN250 mask (raw 0 -> 1).
             floodplain = (
                 ee.ImageCollection(GFP_COLLECTION)
                 .filterBounds(region).mosaic().select([0]).clip(region)
                 .remap([0], [1]).rename("Floodplain")
                 .unmask(0, sameFootprint=False).clip(region).toUint8()
             )
-            pixels = ee.data.computePixels({
-                "expression": floodplain,
-                "fileFormat": "NUMPY_NDARRAY",
-                "bandIds": ["Floodplain"],
-                "grid": {
-                    "dimensions": {"width": width, "height": height},
-                    "affineTransform": {
-                        "scaleX": float(GRID_SCALE), "shearX": 0, "translateX": left,
-                        "shearY": 0, "scaleY": -float(GRID_SCALE), "translateY": top,
-                    },
-                    "crsCode": GRID_CRS,
-                },
-            })
         except Exception as exc:
+            log_floodplain_provider_error("build GFPLAIN250 expression", exc)
             fail_floodplain(classify_floodplain_error(exc))
 
-    # The API returns a structured NumPy array in the explicitly requested grid.
-    # Do not infer CRS or pixel transforms from a separate GeoTIFF download.
+        request = {
+            "expression": floodplain,
+            "bandIds": ["Floodplain"],
+            "grid": {
+                "dimensions": {"width": width, "height": height},
+                "affineTransform": {
+                    "scaleX": float(GRID_SCALE), "shearX": 0, "translateX": left,
+                    "shearY": 0, "scaleY": -float(GRID_SCALE), "translateY": top,
+                },
+                "crsCode": GRID_CRS,
+            },
+        }
+        raw = fetch_floodplain_pixels(request, grid, region)
+
     try:
-        if not isinstance(pixels, np.ndarray) or not pixels.dtype.names or "Floodplain" not in pixels.dtype.names:
-            fail_floodplain("FP-205")
-        raw = np.asarray(pixels["Floodplain"])
-        if raw.shape != (height, width):
-            fail_floodplain("FP-205")
         inside = geometry_mask(
             [mapping(projected.geometry.iloc[0])], transform=transform,
             out_shape=(height, width), invert=True,
