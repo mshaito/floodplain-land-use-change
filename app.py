@@ -27,7 +27,7 @@ import streamlit as st
 import xarray as xr
 from folium.plugins import Draw
 from rasterio.features import geometry_mask, shapes
-from rasterio.warp import Resampling, reproject
+from rasterio.warp import Resampling, reproject, transform_bounds
 from shapely.geometry import mapping, shape
 from streamlit_folium import st_folium
 
@@ -342,6 +342,7 @@ FP_HINTS = {
     "FP-205": "Earth Engine returned a pixel array with an unexpected shape or band.",
     "FP-206": "The local floodplain raster could not be saved. Check server storage and resources.",
     "FP-207": "The study geometry could not be prepared for Earth Engine.",
+    "FP-208": "Earth Engine rejected the pixel-grid coordinate reference system.",
 }
 
 
@@ -354,6 +355,18 @@ class FloodplainExtractionError(RuntimeError):
             f"Reference: {code}."
         )
         super().__init__(message)
+
+
+class FloodplainProjectionError(RuntimeError):
+    """Internal signal to retry a rejected CRS on a geographic download grid."""
+
+
+def is_projection_error(exc):
+    msg = str(exc).lower()
+    return (
+        any(token in msg for token in ("could not parse", "cannot parse", "unable to parse", "failed to parse", "invalid", "not supported", "unsupported", "unrecognized", "not recognized", "unknown"))
+        and any(token in msg for token in ("epsg:", "projection", "crs", "projcs", "projcrs", "wkt", "coordinate reference system"))
+    )
 
 
 def sanitized_provider_detail(exc):
@@ -452,12 +465,16 @@ def _diagnose_floodplain_source(region, request):
         log_floodplain_provider_error("GFPLAIN250 source availability", exc)
 
 
-def fetch_floodplain_pixels(request, grid, region):
+def fetch_floodplain_pixels(request, grid, region, allow_projection_fallback=False):
     """Try NumPy encoding, then GeoTIFF encoding on the identical authorized grid."""
     try:
         pixels = ee.data.computePixels({**request, "fileFormat": "NUMPY_NDARRAY"})
     except Exception as exc:
         log_floodplain_provider_error("NumPy computePixels request", exc)
+        if is_projection_error(exc):
+            if allow_projection_fallback:
+                raise FloodplainProjectionError() from None
+            fail_floodplain("FP-208")
         code = classify_floodplain_error(exc)
         # Avoid redundant expensive requests on known quota, permission or size failures.
         if code != "FP-204":
@@ -472,6 +489,10 @@ def fetch_floodplain_pixels(request, grid, region):
         payload = ee.data.computePixels({**request, "fileFormat": "GEO_TIFF"})
     except Exception as exc:
         log_floodplain_provider_error("GeoTIFF computePixels retry", exc)
+        if is_projection_error(exc):
+            if allow_projection_fallback:
+                raise FloodplainProjectionError() from None
+            fail_floodplain("FP-208")
         code = classify_floodplain_error(exc)
         if code == "FP-204":
             _diagnose_floodplain_source(region, request)
@@ -483,6 +504,51 @@ def fetch_floodplain_pixels(request, grid, region):
         fail_floodplain("FP-205")
     EE_LOG.info("Floodplain pixels retrieved with authenticated GeoTIFF fallback.")
     return raw
+
+
+def ee_grid_definition(grid, *, explicit_wkt=False):
+    """Convert a raster grid to the Earth Engine PixelGrid REST schema."""
+    t = grid["transform"]
+    crs = grid["crs"]
+    definition = {
+        "dimensions": {"width": grid["width"], "height": grid["height"]},
+        "affineTransform": {
+            "scaleX": t.a, "shearX": t.b, "translateX": t.c,
+            "shearY": t.d, "scaleY": t.e, "translateY": t.f,
+        },
+    }
+    # The deployed EE service rejected the EPSG:6933 identifier even for a
+    # constant one-pixel image. Supply its full, equivalent WKT1 definition.
+    if explicit_wkt:
+        definition["crsWkt"] = crs.to_wkt(version="WKT1_GDAL")
+    else:
+        definition["crsCode"] = crs.to_string()
+    return definition
+
+
+def geographic_download_grid(grid):
+    """Build a WGS84 grid that covers the entire equal-area target."""
+    t = grid["transform"]
+    bounds = rasterio.transform.array_bounds(grid["height"], grid["width"], t)
+    west, south, east, north = transform_bounds(grid["crs"], "EPSG:4326", *bounds)
+    # A 0.0019 degree step is at most ~250 m in either EPSG:6933 axis.
+    # Include one extra cell of source coverage on each edge, then restore
+    # the exact 250 m final grid locally using nearest-neighbor resampling.
+    step = GRID_SCALE / 130_000.0
+    left = max(-180.0, west - step)
+    top = min(90.0, north + step)
+    right = min(180.0, east + step)
+    bottom = max(-90.0, south - step)
+    width = max(1, int(np.ceil((right - left) / step)))
+    height = max(1, int(np.ceil((top - bottom) / step)))
+    if width > 9_900 or height > 9_900 or width * height > 25_000_000:
+        fail_floodplain("FP-202")
+    return {
+        "crs": rasterio.crs.CRS.from_epsg(4326),
+        "transform": rasterio.transform.from_bounds(left, bottom, right, top, width, height),
+        "width": width,
+        "height": height,
+    }
 
 
 def export_floodplain(aoi, project, out_path):
@@ -534,16 +600,27 @@ def export_floodplain(aoi, project, out_path):
         request = {
             "expression": floodplain,
             "bandIds": ["Floodplain"],
-            "grid": {
-                "dimensions": {"width": width, "height": height},
-                "affineTransform": {
-                    "scaleX": float(GRID_SCALE), "shearX": 0, "translateX": left,
-                    "shearY": 0, "scaleY": -float(GRID_SCALE), "translateY": top,
-                },
-                "crsCode": GRID_CRS,
-            },
+            "grid": ee_grid_definition(grid, explicit_wkt=True),
         }
-        raw = fetch_floodplain_pixels(request, grid, region)
+        try:
+            raw = fetch_floodplain_pixels(request, grid, region, allow_projection_fallback=True)
+        except FloodplainProjectionError:
+            EE_LOG.warning("Earth Engine rejected the equal-area projection; retrying with EPSG:4326 and local 250 m reprojection.")
+            source_grid = geographic_download_grid(grid)
+            source_request = {**request, "grid": ee_grid_definition(source_grid)}
+            # Download the same categorical mask in a supported CRS.
+            source = fetch_floodplain_pixels(source_request, source_grid, region)
+            try:
+                raw = np.zeros((height, width), dtype="uint8")
+                reproject(
+                    source=np.asarray(source, dtype="uint8"), destination=raw,
+                    src_transform=source_grid["transform"], src_crs=source_grid["crs"],
+                    dst_transform=transform, dst_crs=grid["crs"], dst_nodata=0,
+                    resampling=Resampling.nearest,
+                )
+            except Exception as exc:
+                log_floodplain_provider_error("local geographic raster reprojection", exc)
+                fail_floodplain("FP-205")
 
     try:
         inside = geometry_mask(
