@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 import os
 import re
 import shutil
@@ -94,15 +95,47 @@ def ee_lock():
     return threading.RLock()
 
 
+# A public error reference identifies the failing stage without revealing a key,
+# signed URL, project identifier, or raw Google error to visitors.
+EE_LOG = logging.getLogger("fpluc.earth_engine")
+EE_HINTS = {
+    "EE-101": "Set EE_PROJECT to an Earth Engine-registered project ID.",
+    "EE-102": "EE_SERVICE_ACCOUNT_JSON is not a complete, valid service-account JSON document.",
+    "EE-103": "The JSON key could not be loaded. Verify the private key is intact and belongs to the service account.",
+    "EE-104": "No usable server credentials found. Configure EE_SERVICE_ACCOUNT_JSON or authorized application default credentials.",
+    "EE-105": "Google rejected the service-account token. Verify the account and key are enabled and valid.",
+    "EE-106": "Enable the Earth Engine API for the configured project.",
+    "EE-107": "Register the configured project for Earth Engine and verify its eligibility.",
+    "EE-108": "Check the service account's Earth Engine Resource Viewer and Service Usage Consumer permissions.",
+    "EE-109": "The configured Google Cloud project is invalid or not accessible.",
+    "EE-110": "A Google quota or rate limit was reached. Review the project quotas.",
+    "EE-199": "Earth Engine connection failed for an unclassified reason; verify project access and service health.",
+}
+
+
 class EarthEngineConnectionError(RuntimeError):
-    """Sanitized error for a server-side Earth Engine connection failure."""
+    """Public error with a non-secret diagnostic reference."""
+
+    def __init__(self, code):
+        self.code = code
+        super().__init__(
+            "The floodplain data service is temporarily unavailable. "
+            "Please try again later or contact the app administrator. "
+            f"Reference: {code}."
+        )
 
 
 def service_account_info():
     service_json = setting("EE_SERVICE_ACCOUNT_JSON")
     if not service_json:
         return None
-    return json.loads(service_json) if isinstance(service_json, str) else dict(service_json)
+    info = json.loads(service_json) if isinstance(service_json, str) else dict(service_json)
+    if not isinstance(info, dict) or info.get("type") != "service_account":
+        raise ValueError("Invalid service-account document")
+    if any(not isinstance(info.get(field), str) or not info[field].strip()
+           for field in ("client_email", "private_key", "token_uri")):
+        raise ValueError("Required credential fields missing")
+    return info
 
 
 def configured_ee_project():
@@ -110,35 +143,84 @@ def configured_ee_project():
     project = str(setting("EE_PROJECT", "")).strip()
     if project:
         return project
-    # A complete Google service-account key normally includes its project ID.
     try:
         info = service_account_info()
         return str(info.get("project_id", "")).strip() if info else ""
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, KeyError):
         return ""
+
+
+def classify_ee_error(exc, stage):
+    # Inspect provider text only in memory. Never log or expose the raw exception.
+    if stage == "project":
+        return "EE-101"
+    if stage == "parse":
+        return "EE-102"
+    if stage == "key":
+        return "EE-103"
+    msg = str(exc).lower()
+    if any(phrase in msg for phrase in (
+        "service_disabled", "api has not been used", "api is disabled",
+        "earth engine api is not enabled", "enable the earth engine api",
+        "api has not been enabled",
+    )):
+        return "EE-106"
+    if any(phrase in msg for phrase in (
+        "not registered", "not signed up", "not enabled for earth engine",
+        "earth engine registration", "not authorized to use earth engine",
+    )):
+        return "EE-107"
+    if any(phrase in msg for phrase in (
+        "invalid_grant", "invalid jwt", "invalid signature", "account has been deleted",
+        "account disabled", "unauthenticated", "invalid credentials",
+    )) or type(exc).__name__ == "RefreshError":
+        return "EE-105"
+    if any(phrase in msg for phrase in (
+        "quota", "rate limit", "resource_exhausted", "too many requests", "429",
+    )):
+        return "EE-110"
+    if any(phrase in msg for phrase in (
+        "serviceusage.services.use", "permission_denied", "permission denied",
+        "does not have permission", "forbidden", "403",
+    )):
+        return "EE-108"
+    if any(phrase in msg for phrase in (
+        "project not found", "project does not exist", "invalid project", "invalid consumer",
+        "consumer_invalid", "project is not found",
+    )):
+        return "EE-109"
+    if (type(exc).__name__ == "DefaultCredentialsError" or
+            any(phrase in msg for phrase in (
+                "default credentials", "please authorize access", "earthengine authenticate",
+                "no credentials", "could not find credentials",
+            ))):
+        return "EE-104"
+    return "EE-199"
 
 
 def initialize_ee(project):
     """Connect silently with owner credentials; never prompt a visitor to sign in."""
+    stage = "project"
     try:
         if not project.strip():
             raise ValueError("Missing server project")
+        stage = "parse"
         info = service_account_info()
         if info:
+            stage = "key"
             credentials = ee.ServiceAccountCredentials(
                 info["client_email"], key_data=json.dumps(info)
             )
+            stage = "connect"
             ee.Initialize(credentials=credentials, project=project.strip())
         else:
-            # For local development or a server with Application Default Credentials.
-            # No ee.Authenticate() call, token prompt or visitor login is used.
+            # Local development / servers with existing application default credentials.
+            stage = "connect"
             ee.Initialize(project=project.strip())
     except Exception as exc:
-        # Do not expose credentials, cloud project IDs or provider error details.
-        raise EarthEngineConnectionError(
-            "The floodplain data service is temporarily unavailable. "
-            "Please try again later or contact the app administrator."
-        ) from exc
+        code = classify_ee_error(exc, stage)
+        EE_LOG.warning("Earth Engine initialization failed [%s]. %s", code, EE_HINTS[code])
+        raise EarthEngineConnectionError(code) from None
 
 
 def normalized_aoi(gdf):
@@ -252,44 +334,134 @@ def extract_member(archive, target, suffix, preferred_name=None):
     return Path(target)
 
 
+FP_HINTS = {
+    "FP-201": "The GFPLAIN250 collection is inaccessible or missing, or the service account cannot compute pixels.",
+    "FP-202": "Earth Engine rejected the request size or computation limits. Try a smaller boundary.",
+    "FP-203": "Earth Engine quota or rate limit reached. Check project quotas.",
+    "FP-204": "Earth Engine could not compute GFPLAIN250 pixels. Check asset access or service health.",
+    "FP-205": "Earth Engine returned a pixel array with an unexpected shape or band.",
+    "FP-206": "The local floodplain raster could not be saved. Check server storage and resources.",
+    "FP-207": "The study geometry could not be prepared for Earth Engine.",
+}
+
+
+class FloodplainExtractionError(RuntimeError):
+    def __init__(self, code):
+        self.code = code
+        message = (
+            "Earth Engine could not complete the floodplain extraction. "
+            "Please try a smaller boundary or contact the app administrator. "
+            f"Reference: {code}."
+        )
+        super().__init__(message)
+
+
+def fail_floodplain(code):
+    EE_LOG.warning("Floodplain extraction failed [%s]. %s", code, FP_HINTS[code])
+    raise FloodplainExtractionError(code) from None
+
+
+def classify_floodplain_error(exc):
+    message = str(exc).lower()  # Inspect privately; never log raw provider details.
+    if any(p in message for p in (
+        "quota", "rate limit", "resource_exhausted", "too many requests", "429"
+    )):
+        return "FP-203"
+    if any(p in message for p in (
+        "too many pixels", "request size", "maximum grid", "too large",
+        "memory limit", "computation timed out", "computation is too large"
+    )):
+        return "FP-202"
+    if any(p in message for p in (
+        "permission", "forbidden", "not found", "access denied", "asset not",
+        "no bands", "empty image", "403", "404"
+    )):
+        return "FP-201"
+    return "FP-204"
+
+
 def export_floodplain(aoi, project, out_path):
-    """Export GFPLAIN250, preserving the notebook's 0 -> 1 floodplain convention."""
-    # A conservative guard against EE's synchronous download size/dimension limits.
-    xmin, ymin, xmax, ymax = aoi.to_crs(GRID_CRS).total_bounds
-    width = int(np.ceil((xmax - xmin) / GRID_SCALE)) + 2
-    height = int(np.ceil((ymax - ymin) / GRID_SCALE)) + 2
+    """Request GFPLAIN250 pixels directly through authenticated Earth Engine."""
+    # Construct an explicit pixel-aligned 250 m equal-area grid.
+    # A single UInt8 band at this limit is safely below the computePixels
+    # request limit (48 MB uncompressed). No unauthenticated download URL.
+    projected = aoi.to_crs(GRID_CRS)
+    xmin, ymin, xmax, ymax = projected.total_bounds
+    left = float(np.floor(xmin / GRID_SCALE) * GRID_SCALE)
+    right = float(np.ceil(xmax / GRID_SCALE) * GRID_SCALE)
+    bottom = float(np.floor(ymin / GRID_SCALE) * GRID_SCALE)
+    top = float(np.ceil(ymax / GRID_SCALE) * GRID_SCALE)
+    width = max(1, int(round((right - left) / GRID_SCALE)))
+    height = max(1, int(round((top - bottom) / GRID_SCALE)))
     if width > 9_900 or height > 9_900 or width * height > 25_000_000:
         raise ValueError("The boundary is too large for a single Earth Engine export. Select a smaller area.")
+
+    transform = rasterio.transform.from_origin(left, top, GRID_SCALE, GRID_SCALE)
+    grid = {
+        "crs": rasterio.crs.CRS.from_string(GRID_CRS),
+        "transform": transform,
+        "width": width,
+        "height": height,
+    }
     geom = aoi.geometry.iloc[0]
     with ee_lock():
         initialize_ee(project)
-        region = ee.Geometry(json.loads(json.dumps(mapping(geom))), proj="EPSG:4326", geodesic=False)
-        floodplain = (
-            ee.ImageCollection(GFP_COLLECTION)
-            .filterBounds(region).mosaic().clip(region)
-            .remap([0], [1]).rename("Floodplain")
-            .unmask(0, sameFootprint=False).clip(region).toUint8()
-        )
-        url = floodplain.getDownloadURL({
-            "name": "floodplain", "scale": GRID_SCALE, "crs": GRID_CRS,
-            "region": region, "format": "GEO_TIFF", "filePerBand": False,
-        })
-        download_file(url, out_path)
-    with rasterio.open(out_path) as src:
-        raw = src.read(1, masked=True)
-        profile = src.profile.copy()
-        if src.crs is None or src.crs.to_epsg() != 6933:
-            raise RuntimeError("Earth Engine did not return the requested equal-area CRS.")
-        local_aoi = aoi.to_crs(src.crs)
+        try:
+            region = ee.Geometry(
+                json.loads(json.dumps(mapping(geom))),
+                proj="EPSG:4326", geodesic=False,
+            )
+        except Exception:
+            fail_floodplain("FP-207")
+        try:
+            # Preserve the source notebook's GFPLAIN250 convention: raw 0
+            # becomes 1; unmatched/masked pixels become 0 in the output.
+            floodplain = (
+                ee.ImageCollection(GFP_COLLECTION)
+                .filterBounds(region).mosaic().select([0]).clip(region)
+                .remap([0], [1]).rename("Floodplain")
+                .unmask(0, sameFootprint=False).clip(region).toUint8()
+            )
+            pixels = ee.data.computePixels({
+                "expression": floodplain,
+                "fileFormat": "NUMPY_NDARRAY",
+                "bandIds": ["Floodplain"],
+                "grid": {
+                    "dimensions": {"width": width, "height": height},
+                    "affineTransform": {
+                        "scaleX": float(GRID_SCALE), "shearX": 0, "translateX": left,
+                        "shearY": 0, "scaleY": -float(GRID_SCALE), "translateY": top,
+                    },
+                    "crsCode": GRID_CRS,
+                },
+            })
+        except Exception as exc:
+            fail_floodplain(classify_floodplain_error(exc))
+
+    # The API returns a structured NumPy array in the explicitly requested grid.
+    # Do not infer CRS or pixel transforms from a separate GeoTIFF download.
+    try:
+        if not isinstance(pixels, np.ndarray) or not pixels.dtype.names or "Floodplain" not in pixels.dtype.names:
+            fail_floodplain("FP-205")
+        raw = np.asarray(pixels["Floodplain"])
+        if raw.shape != (height, width):
+            fail_floodplain("FP-205")
         inside = geometry_mask(
-            [mapping(local_aoi.geometry.iloc[0])], transform=src.transform,
-            out_shape=raw.shape, invert=True,
+            [mapping(projected.geometry.iloc[0])], transform=transform,
+            out_shape=(height, width), invert=True,
         )
-        flood = ((raw.filled(0) == 1) & inside).astype("uint8")
+        flood = ((raw == 1) & inside).astype("uint8")
+    except FloodplainExtractionError:
+        raise
+    except Exception:
+        fail_floodplain("FP-205")
     if not flood.any():
         raise ValueError("No GFPLAIN250 floodplain pixels were found in the selected boundary.")
-    write_raster(out_path, flood, profile, nodata=0)
-    return flood, profile
+    try:
+        write_raster(out_path, flood, grid, nodata=0)
+    except Exception:
+        fail_floodplain("FP-206")
+    return flood, grid
 
 
 def download_usgs_pair(years, work):
@@ -470,6 +642,7 @@ def analyze(aoi, source, start, end, project, project_name, increases_only, repo
         output.mkdir()
         report("Extracting global floodplain from Earth Engine…")
         flood, grid = export_floodplain(aoi, project, output / "floodplain.tif")
+        report("Floodplain extracted. Preparing the study-area and floodplain GIS layers…")
         aoi.to_file(output / "boundary_GCS.shp", index=False)
         fp_gdf = polygonize_value(flood, 1, grid)
         fp_gdf.to_file(output / "floodplain.shp", index=False)
@@ -537,7 +710,7 @@ def main():
     project = configured_ee_project()
     service_configured = bool(project)
     if not service_configured:
-        st.warning("The floodplain data service is temporarily unavailable. Please contact the app administrator.")
+        st.warning("The floodplain data service is temporarily unavailable. Please contact the app administrator. Reference: EE-101.")
 
     with st.sidebar:
         st.header("Project settings")
@@ -588,6 +761,8 @@ def main():
                 try:
                     with st.spinner("Loading floodplains…"):
                         st.session_state["floodplain_preview"] = floodplain_preview(project)
+                except EarthEngineConnectionError as exc:
+                    st.error(str(exc))
                 except Exception:
                     st.error("Floodplain preview is temporarily unavailable. Please try again later or contact the app administrator.")
         map_state = st_folium(
@@ -631,7 +806,7 @@ def main():
                     result = analyze(aoi, source, int(start), int(end), project, name, increases_only, st.write)
                     st.session_state["analysis_result"] = result
                     status.update(label="Analysis complete", state="complete", expanded=False)
-                except (EarthEngineConnectionError, ValueError) as exc:
+                except (EarthEngineConnectionError, FloodplainExtractionError, ValueError) as exc:
                     status.update(label="Analysis could not finish", state="error")
                     st.error(str(exc))
                 except Exception:
